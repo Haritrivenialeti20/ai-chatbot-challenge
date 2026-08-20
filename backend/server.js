@@ -1,39 +1,83 @@
-const express = require('express');
-const cors = require('cors');
-const dotenv = require('dotenv');
-const fetch = require('node-fetch');
+const path = require('path')
+const express = require('express')
+const cors = require('cors')
+const dotenv = require('dotenv')
+const fetch = require('node-fetch')
 
-// Initialize dotenv at the top
-dotenv.config();
+dotenv.config()
 
-const app = express();
-const PORT = process.env.PORT || 3000;
+const app = express()
+const PORT = Number.parseInt(process.env.PORT || '3000', 10)
+const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions'
+const MODEL = process.env.OPENROUTER_MODEL || 'openai/gpt-4o-mini'
+const MAX_MESSAGES = 40
 
-// Enable CORS and JSON parsing
-app.use(cors());
-app.use(express.json());
+app.use(cors())
+app.use(express.json({ limit: '100kb' }))
+app.use(express.static(path.join(__dirname, '../frontend')))
 
-// Health check route to verify server status
 app.get('/health', (req, res) => {
-  res.json({ status: "ok" });
-});
+  res.json({ status: 'ok', model: MODEL })
+})
 
-/**
- * AI Chat Route
- * This is where the magic happens.
- */
+function validateMessages(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return 'messages must be a non-empty array'
+  }
+  if (messages.length > MAX_MESSAGES) {
+    return `conversation cannot exceed ${MAX_MESSAGES} messages`
+  }
+  const hasInvalidMessage = messages.some(
+    (message) =>
+      !message ||
+      !['user', 'assistant', 'system'].includes(message.role) ||
+      typeof message.content !== 'string' ||
+      message.content.trim().length === 0,
+  )
+  return hasInvalidMessage ? 'each message needs a valid role and non-empty content' : null
+}
+
 app.post('/chat', async (req, res) => {
-  // TODO: Implement the AI chat route
-  // 1. Extract `messages` from req.body
-  // 2. Read API key from process.env.OPENROUTER_API_KEY
-  // 3. POST to https://openrouter.ai/api/v1/chat/completions
-  //    with Authorization: Bearer <key> and the messages array
-  // 4. Return the AI reply as { reply: "..." }
-  
-  // Placeholder response (will be replaced by student)
-  res.status(501).json({ error: "Method Not Implemented" });
-});
+  const { messages } = req.body || {}
+  const validationError = validateMessages(messages)
+  if (validationError) return res.status(400).json({ error: validationError })
 
-app.listen(PORT, () => {
-  console.log(`Server is running on port ${PORT}`);
-});
+  const apiKey = process.env.OPENROUTER_API_KEY
+  if (!apiKey) {
+    return res.status(503).json({ error: 'AI provider is not configured on the server' })
+  }
+
+  try {
+    const response = await fetch(OPENROUTER_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': process.env.APP_URL || 'http://localhost:3000',
+        'X-Title': 'Secure AI Chatbot',
+      },
+      body: JSON.stringify({ model: MODEL, messages }),
+    })
+
+    const data = await response.json()
+    if (!response.ok) {
+      console.error('OpenRouter request failed:', response.status, data)
+      return res.status(502).json({ error: 'The AI provider could not complete the request' })
+    }
+
+    const reply = data?.choices?.[0]?.message?.content
+    if (typeof reply !== 'string' || reply.length === 0) {
+      return res.status(502).json({ error: 'The AI provider returned an empty response' })
+    }
+    return res.json({ reply })
+  } catch (error) {
+    console.error('AI request error:', error.message)
+    return res.status(502).json({ error: 'Unable to reach the AI provider' })
+  }
+})
+
+if (require.main === module) {
+  app.listen(PORT, () => console.log(`Server is running on port ${PORT}`))
+}
+
+module.exports = { app, validateMessages }
